@@ -70,6 +70,12 @@ def _send_meeting_notification_async(meeting_id, is_overdue=False, skip_calendar
         if Config.ALWAYS_NOTIFY_ORGANIZER and organizer_email:
             recipients[organizer_email] = organizer_name
 
+        # Add Meet Agent Bot Email if configured
+        bot_email = getattr(Config, 'MEET_AGENT_BOT_EMAIL', None)
+        bot_name = getattr(Config, 'BOT_NAME', 'AI Meeting Facilitator')
+        if bot_email and bot_email.strip():
+            recipients[bot_email.strip()] = bot_name
+
         # If no participants are selected (and organizer is not notified/exists), do not send any emails
         if not recipients:
             logger.warning("No meeting participants found. Email notification skipped.")
@@ -172,13 +178,14 @@ def _send_meeting_notification_async(meeting_id, is_overdue=False, skip_calendar
                 if not is_overdue:
                     subject = f"KT Schedule: {meeting['title']} Agenda & Meeting Details"
                     
+                platform_label = "Microsoft Teams meeting" if (meeting.get('meeting_link') and 'teams' in meeting.get('meeting_link').lower()) else ("Google Meet" if (meeting.get('meeting_link') and 'meet.google' in meeting.get('meeting_link').lower()) else "meeting")
                 description_row = f"""
               <tr>
                 <td colspan="2">
                   <div style="font-weight: bold; margin-bottom: 5px; color: #111827; font-size: 15px;">Session Window: {session_window}</div>
                   {agenda_html}
                   <div style="margin-top: 15px; font-style: italic; color: #4b5563; font-size: 13px;">
-                    Note: Please join the common Google Meet link at your respective topic time slots.
+                    Note: Please join the {platform_label} link at your respective topic time slots.
                   </div>
                 </td>
               </tr>
@@ -221,6 +228,8 @@ def _send_meeting_notification_async(meeting_id, is_overdue=False, skip_calendar
         for p in participants:
             if p.get('email'):
                 attendees_ics += f"ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN={p.get('name')}:mailto:{p['email']}\n"
+        if bot_email and bot_email.strip():
+            attendees_ics += f"ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN={bot_name}:mailto:{bot_email.strip()}\n"
         
         ics_content = f"""BEGIN:VCALENDAR
 VERSION:2.0
@@ -470,8 +479,16 @@ def _send_reschedule_notification_async(meeting_id, new_scheduled_dt, reason="")
         """
         participants = execute_query(participants_query, (meeting_id,))
 
-        knowledge_givers = [p for p in participants if p.get('role') in ('outgoing_sme', 'Outgoing SME (Knowledge Giver)')]
-        knowledge_receivers = [p for p in participants if p.get('role') in ('incoming_member', 'Incoming Team Member (Knowledge Receiver)')]
+        def _is_giver(p):
+            r = (p.get('role') or '').lower()
+            return 'giver' in r or 'outgoing' in r or r == 'outgoing_sme'
+
+        def _is_receiver(p):
+            r = (p.get('role') or '').lower()
+            return 'receiver' in r or 'incoming' in r or r == 'incoming_member'
+
+        knowledge_givers = [p for p in participants if _is_giver(p)]
+        knowledge_receivers = [p for p in participants if _is_receiver(p)]
 
         recipients = {}
         for p in participants:
@@ -480,6 +497,11 @@ def _send_reschedule_notification_async(meeting_id, new_scheduled_dt, reason="")
 
         if Config.ALWAYS_NOTIFY_ORGANIZER and organizer_email:
             recipients[organizer_email] = organizer_name
+
+        bot_email = getattr(Config, 'MEET_AGENT_BOT_EMAIL', None)
+        bot_name = getattr(Config, 'BOT_NAME', 'AI Meeting Facilitator')
+        if bot_email and bot_email.strip():
+            recipients[bot_email.strip()] = bot_name
 
         if not recipients:
             logger.warning(f"No participants found for reschedule notification on meeting {meeting_id}. Skipped.")
@@ -514,6 +536,8 @@ def _send_reschedule_notification_async(meeting_id, new_scheduled_dt, reason="")
         for p in participants:
             if p.get('email'):
                 attendees_ics += f"ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN={p.get('name')}:mailto:{p['email']}\n"
+        if bot_email and bot_email.strip():
+            attendees_ics += f"ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN={bot_name}:mailto:{bot_email.strip()}\n"
 
         ics_content = f"""BEGIN:VCALENDAR
 VERSION:2.0
@@ -718,8 +742,10 @@ END:VCALENDAR"""
             success = EmailService.send_html_email(email, subject, html_content, ics_content=ics_content)
             if success:
                 logger.info(f"Reschedule Email Sent: Meeting ID = {meeting_id}, Recipient = {email}")
+                print(f"[EMAIL NOTIFICATION] Reschedule email successfully sent to {name} <{email}> for Meeting #{meeting_id}", flush=True)
             else:
                 logger.error(f"Reschedule Email Failed: Meeting ID = {meeting_id}, Recipient = {email}")
+                print(f"[EMAIL NOTIFICATION ERROR] Failed to send reschedule email to {name} <{email}> for Meeting #{meeting_id}", flush=True)
 
     except Exception as e:
         logger.error(f"Reschedule Notification Service error for meeting {meeting_id}: {e}")
@@ -743,7 +769,7 @@ def _send_final_assessment_reminder_async(plan_id):
         from datetime import datetime
 
         # 1. Fetch plan info
-        plan_query = "SELECT id, application_name, is_final_unlocked, final_deadline_extension_days FROM kt_plans WHERE id = %s"
+        plan_query = "SELECT id, application_name, is_final_unlocked, final_deadline_extension_days, project_config FROM kt_plans WHERE id = %s"
         plan_res = execute_query(plan_query, (plan_id,))
         if not plan_res:
             logger.error(f"Final Assessment Reminder Error: Plan {plan_id} not found.")
@@ -752,7 +778,11 @@ def _send_final_assessment_reminder_async(plan_id):
         plan_info = plan_res[0]
         app_name = plan_info.get('application_name') or f"Plan #{plan_id}"
         is_unlocked = bool(plan_info.get('is_final_unlocked'))
-        deadline_days = plan_info.get('final_deadline_extension_days') or 90
+        deadline_days = plan_info.get('final_deadline_extension_days')
+        if not deadline_days or deadline_days == 90:
+            from services.plan_service import get_reverse_kt_days_from_config
+            rkt_days = get_reverse_kt_days_from_config(plan_info.get('project_config'))
+            deadline_days = rkt_days if (rkt_days and rkt_days > 0) else (deadline_days or 90)
 
         # 2. Check if plan topics are completed or if manager unlocked
         comp_query = """
@@ -923,15 +953,15 @@ def _send_final_assessment_reminder_async(plan_id):
 
 
 
-def trigger_plan_requirements_notification(plan_id, sud_recipients, shadow_mappings, lead_recipients, final_assessment_recipients=None):
-    if not (sud_recipients or shadow_mappings or lead_recipients or final_assessment_recipients):
+def trigger_plan_requirements_notification(plan_id, sud_recipients, shadow_mappings, lead_recipients, final_assessment_recipients=None, reverse_kt_recipients=None):
+    if not (sud_recipients or shadow_mappings or lead_recipients or final_assessment_recipients or reverse_kt_recipients):
         return
-    thread = threading.Thread(target=_send_plan_requirements_notification_async, args=(plan_id, sud_recipients, shadow_mappings, lead_recipients, final_assessment_recipients))
+    thread = threading.Thread(target=_send_plan_requirements_notification_async, args=(plan_id, sud_recipients, shadow_mappings, lead_recipients, final_assessment_recipients, reverse_kt_recipients))
     thread.daemon = True
     thread.start()
     logger.info(f"Spawned background plan requirements notification thread for plan ID: {plan_id}")
 
-def _send_plan_requirements_notification_async(plan_id, sud_recipients, shadow_mappings, lead_recipients, final_assessment_recipients=None):
+def _send_plan_requirements_notification_async(plan_id, sud_recipients, shadow_mappings, lead_recipients, final_assessment_recipients=None, reverse_kt_recipients=None):
     logger.info(f"Plan requirements notification thread started for plan ID: {plan_id}")
     try:
         from services.email_service import EmailService
@@ -1021,6 +1051,10 @@ def _send_plan_requirements_notification_async(plan_id, sud_recipients, shadow_m
         if sud_recipients:
             sud_sh = fetch_stakeholders(sud_recipients)
             send_requirement_email(sud_sh, "SUD Document Upload Mandatory", f"You are required to upload the SUD document after the last meeting date ({last_date_str}) for the plan {app_name}.")
+
+        if reverse_kt_recipients:
+            rkt_sh = fetch_stakeholders(reverse_kt_recipients)
+            send_requirement_email(rkt_sh, "Reverse KT Phase", f"You have been assigned to participate in the Reverse KT presentation and evaluation phase for the plan {app_name}. Please prepare your demonstration according to the plan criteria (passing threshold: 80% or above).")
             
         if shadow_mappings:
             for mapping in shadow_mappings:
@@ -1038,14 +1072,14 @@ def _send_plan_requirements_notification_async(plan_id, sud_recipients, shadow_m
                     part_names = ", ".join([p['name'] for p in parts_sh])
                     
                     # Email to organizer
-                    send_requirement_email([org], "Shadow Resourcing Phase", f"You have been assigned as the lead for the shadow resources ({part_names}) for the plan {app_name}.")
+                    send_requirement_email([org], "Shadow Support Phase", f"You have been assigned as the lead for the shadow resources ({part_names}) for the plan {app_name}.")
                     
                     # Email to participants
-                    send_requirement_email(parts_sh, "Shadow Resourcing Phase", f"You have been assigned as a shadow resource for the plan {app_name} under the leadership of {org['name']}. This phase will begin after the last meeting date ({last_date_str}).")
+                    send_requirement_email(parts_sh, "Shadow Support Phase", f"You have been assigned as a shadow resource for the plan {app_name} under the leadership of {org['name']}. This phase will begin after the last meeting date ({last_date_str}).")
 
         if lead_recipients:
             lead_sh = fetch_stakeholders(lead_recipients)
-            send_requirement_email(lead_sh, "Lead Resourcing Phase", f"You will be the lead resource after completion of shadow resourcing for the plan {app_name}.")
+            send_requirement_email(lead_sh, "Lead Support Phase", f"You will be the lead resource after completion of shadow support for the plan {app_name}.")
 
         if final_assessment_recipients:
             fa_sh = fetch_stakeholders(final_assessment_recipients)

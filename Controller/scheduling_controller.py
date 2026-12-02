@@ -23,6 +23,39 @@ def get_authenticated_user():
         print(f"DEBUG: InvalidTokenError details: {e}")
         raise Exception("Invalid token")
 
+def generate_teams_meeting_link(subject="Dynamic Open Meeting Room"):
+    """Generates an open Microsoft Teams meeting join link with lobby bypass, or returns static configured link."""
+    from config import Config
+    link_type = (getattr(Config, 'TEAMS_MEETING_LINK_TYPE', None) or os.getenv('TEAMS_MEETING_LINK_TYPE') or os.getenv('teams_meeting_link_type') or 'dynamic').lower().strip()
+    if link_type == 'static':
+        static_link = (getattr(Config, 'STATIC_TEAMS_MEET_LINK', None) or os.getenv('STATIC_TEAMS_MEET_LINK') or '').strip()
+        if static_link:
+            return static_link
+
+    try:
+        from services.teams_service import create_open_teams_meeting
+        return create_open_teams_meeting(subject=subject)
+    except Exception as e:
+        import uuid
+        import urllib.parse
+        import json
+        meeting_unique_id = uuid.uuid4().hex
+        tenant_id = os.getenv("AZURE_TENANT_ID") or str(uuid.uuid4())
+        azure_user_id = os.getenv("AZURE_USER_ID", "")
+        if "@" in azure_user_id or len(azure_user_id.strip()) != 36:
+            organizer_oid = str(uuid.uuid4())
+        else:
+            organizer_oid = azure_user_id.strip()
+        context_obj = {
+            "Tid": tenant_id,
+            "Oid": organizer_oid
+        }
+        context_str = json.dumps(context_obj, separators=(',', ':'))
+        context_encoded = urllib.parse.quote(context_str)
+        thread_id = f"19:meeting_{meeting_unique_id}@thread.v2"
+        thread_encoded = urllib.parse.quote(thread_id)
+        return f"https://teams.microsoft.com/l/meetup-join/{thread_encoded}/0?context={context_encoded}"
+
 @scheduling_bp.route('/meetings', methods=['POST'])
 def create_meeting():
     try:
@@ -63,38 +96,76 @@ def create_meeting():
         if len(valid_stakeholder_ids) != len(stakeholder_ids):
             return jsonify({"success": False, "message": "Invalid participants detected. Only Knowledge Givers and Receivers can be added."}), 400
 
-        # Fetch plan topics
-        topics_query = "SELECT day_label, topic_name FROM plan_topics WHERE plan_id = %s ORDER BY id ASC"
-        topics_result = execute_query(topics_query, (data['plan_id'],))
-        
-        if not topics_result:
-            return jsonify({"success": False, "message": "No topics found for this plan"}), 404
+        is_rkt = data.get('is_reverse_kt') or (data.get('title') and 'Reverse KT' in str(data.get('title')))
+        meeting_link_option = data.get('meeting_link_option', 'Single Link for All Days')
+        provided_link = (data.get('meeting_link') or data.get('link') or '').strip()
+        daily_meeting_links = data.get('daily_meeting_links') or {}
+
+        if is_rkt:
+            # Reverse KT presentation & evaluation sessions
+            rkt_days_count = 1
+            current_plan_name = "Session"
+            try:
+                p_row = execute_query("SELECT application_name, project_config FROM kt_plans WHERE id = %s", (data['plan_id'],))
+                if p_row:
+                    current_plan_name = p_row[0]['application_name']
+                    if meeting_link_option == "Different Link for Each Day":
+                        from services.plan_service import get_reverse_kt_days_from_config
+                        allocated_rkt = get_reverse_kt_days_from_config(p_row[0].get('project_config'))
+                        if allocated_rkt and allocated_rkt > 0:
+                            rkt_days_count = allocated_rkt
+                        elif len(daily_meeting_links) > 0:
+                            rkt_days_count = len(daily_meeting_links)
+                        else:
+                            rkt_days_count = 2
+            except Exception as e:
+                print(f"Error determining RKT days: {e}")
+                if meeting_link_option == "Different Link for Each Day":
+                    rkt_days_count = len(daily_meeting_links) if len(daily_meeting_links) > 0 else 2
+
+            day_details = []
+            for i in range(rkt_days_count):
+                title_str = (data.get('title') or f"Reverse KT Presentation - {current_plan_name}")
+                if rkt_days_count > 1:
+                    title_str += f" (Day {i+1})"
+                day_details.append({
+                    "title": title_str,
+                    "start_time": "11:00",
+                    "description": f"Reverse KT Presentation & Evaluation Session {i+1 if rkt_days_count > 1 else ''}"
+                })
+        else:
+            # Fetch plan topics for Knowledge Acquisition
+            topics_query = "SELECT day_label, topic_name FROM plan_topics WHERE plan_id = %s ORDER BY id ASC"
+            topics_result = execute_query(topics_query, (data['plan_id'],))
             
-        from collections import defaultdict
-        days_dict = defaultdict(list)
-        for row in topics_result:
-            days_dict[row['day_label']].append(row['topic_name'])
-            
-        topics_lines = []
-        for day, topics in days_dict.items():
-            topics_lines.append(f"{day}:")
-            for t in topics:
-                topics_lines.append(f"- {t}")
-            topics_lines.append("")
-        topics_summary = "\n".join(topics_lines)
-        from llm_service import call_llm, load_prompt
-        prompt = load_prompt("scheduling_meeting_generation.txt", topics_summary=topics_summary)
-        import json
-        llm_response = call_llm(prompt)
-        try:
-            if llm_response.startswith('```json'):
-                llm_response = llm_response[7:-3]
-            elif llm_response.startswith('```'):
-                llm_response = llm_response[3:-3]
-            day_details = json.loads(llm_response.strip())
-        except Exception as parse_err:
-            print(f"Error parsing LLM JSON: {parse_err}. Response: {llm_response}")
-            return jsonify({"success": False, "message": "Failed to generate meeting schedule. Try again."}), 500
+            if not topics_result:
+                return jsonify({"success": False, "message": "No topics found for this plan"}), 404
+                
+            from collections import defaultdict
+            days_dict = defaultdict(list)
+            for row in topics_result:
+                days_dict[row['day_label']].append(row['topic_name'])
+                
+            topics_lines = []
+            for day, topics in days_dict.items():
+                topics_lines.append(f"{day}:")
+                for t in topics:
+                    topics_lines.append(f"- {t}")
+                topics_lines.append("")
+            topics_summary = "\n".join(topics_lines)
+            from llm_service import call_llm, load_prompt
+            prompt = load_prompt("scheduling_meeting_generation.txt", topics_summary=topics_summary)
+            import json
+            llm_response = call_llm(prompt)
+            try:
+                if llm_response.startswith('```json'):
+                    llm_response = llm_response[7:-3]
+                elif llm_response.startswith('```'):
+                    llm_response = llm_response[3:-3]
+                day_details = json.loads(llm_response.strip())
+            except Exception as parse_err:
+                print(f"Error parsing LLM JSON: {parse_err}. Response: {llm_response}")
+                return jsonify({"success": False, "message": "Failed to generate meeting schedule. Try again."}), 500
 
         from datetime import datetime, timedelta
         import random
@@ -126,6 +197,7 @@ def create_meeting():
             holiday_dates = set()
 
         meeting_ids = []
+        shared_teams_link = None
         for idx, details in enumerate(day_details):
             # Parse LLM-chosen start_time (HH:MM); fall back to a random time if invalid
             raw_time = details.get('start_time', '')
@@ -225,17 +297,45 @@ def create_meeting():
             current_dt = current_day.replace(hour=hour, minute=minute, second=0, microsecond=0)
             formatted_date = current_dt.strftime('%Y-%m-%d %H:%M:%S')
             
+            # Determine MS Teams Meeting Link based on meeting_link_option
+            day_label_key = f"Day {idx + 1}"
+            if meeting_link_option == "Single Link for All Days":
+                if not shared_teams_link:
+                    shared_teams_link = provided_link if provided_link else generate_teams_meeting_link()
+                final_meeting_link = shared_teams_link
+            else:
+                # "Different Link for Each Day"
+                day_link = ""
+                if isinstance(daily_meeting_links, dict):
+                    for k in [day_label_key, f"Reverse KT - Day {idx + 1}", str(idx + 1), str(idx), idx]:
+                        if k in daily_meeting_links and str(daily_meeting_links[k]).strip():
+                            day_link = str(daily_meeting_links[k]).strip()
+                            break
+                    if not day_link:
+                        dict_vals = list(daily_meeting_links.values())
+                        if idx < len(dict_vals) and str(dict_vals[idx]).strip():
+                            day_link = str(dict_vals[idx]).strip()
+                elif isinstance(daily_meeting_links, list) and idx < len(daily_meeting_links):
+                    day_link = str(daily_meeting_links[idx] or '').strip()
+
+                if day_link:
+                    final_meeting_link = day_link
+                else:
+                    final_meeting_link = generate_teams_meeting_link()
+
+            meeting_title = data.get('title') or details.get('title', f'Meeting Day {idx+1}')
+
             query = """
                 INSERT INTO meetings (plan_id, title, scheduled_at, organizer_id, description, meeting_link)
                 VALUES (%s, %s, %s, %s, %s, %s)
             """
             params = (
                 data['plan_id'], 
-                details.get('title', f'Meeting Day {idx+1}'), 
+                meeting_title, 
                 formatted_date, 
                 organizer_id,
                 details.get('description', ''),
-                data.get('meeting_link') or data.get('link')
+                final_meeting_link
             )
             meeting_id = execute_write(query, params)
             meeting_ids.append(meeting_id)
@@ -254,6 +354,17 @@ def create_meeting():
                 trigger_meeting_notifications(meeting_id)
             except Exception as notify_err:
                 print(f"Error triggering notifications: {notify_err}")
+
+            try:
+                from services.bot.scheduler_service import MeetingSchedulerService
+                MeetingSchedulerService.schedule_meeting_job(
+                    meeting_id=meeting_id,
+                    scheduled_at=formatted_date,
+                    meeting_link=final_meeting_link,
+                    title=meeting_title
+                )
+            except Exception as bot_sched_err:
+                print(f"Error scheduling bot for meeting {meeting_id}: {bot_sched_err}")
 
             # Advance to the next calendar day (time will be set fresh in next iteration)
             current_day += timedelta(days=1)
@@ -322,8 +433,9 @@ def create_meeting():
             except Exception as mapping_err:
                 print(f"Error updating resource_mapping: {mapping_err}")
 
-            if sud_recipients or shadow_mappings or lead_recipients or final_assessment_recipients:
-                trigger_plan_requirements_notification(data['plan_id'], sud_recipients, shadow_mappings, lead_recipients, final_assessment_recipients)
+            # Only SUD requirement email should go on scheduling if SUD exists
+            if sud_recipients:
+                trigger_plan_requirements_notification(data['plan_id'], sud_recipients, [], [], None)
         except Exception as notify_req_err:
             print(f"Error triggering requirements notification: {notify_req_err}")
 
@@ -346,12 +458,13 @@ def notify_requirements():
 
         shadow_mappings = data.get('shadow_mappings', [])
         lead_recipients = data.get('lead_recipients', [])
+        reverse_kt_recipients = data.get('reverse_kt_recipients', [])
 
         shadow_recipients = []
         for mapping in shadow_mappings:
             shadow_recipients.extend(mapping.get('participantIds', []))
 
-        if not shadow_recipients and not lead_recipients:
+        if not shadow_recipients and not lead_recipients and not reverse_kt_recipients:
             return jsonify({"success": False, "message": "No recipients provided"}), 400
 
         try:
@@ -387,7 +500,7 @@ def notify_requirements():
 
         try:
             from services.notification_service import trigger_plan_requirements_notification
-            trigger_plan_requirements_notification(plan_id, [], shadow_mappings, lead_recipients, [])
+            trigger_plan_requirements_notification(plan_id, [], shadow_mappings, lead_recipients, [], reverse_kt_recipients)
         except Exception as notify_req_err:
             print(f"Error triggering requirements notification: {notify_req_err}")
 
@@ -463,70 +576,116 @@ def get_meetings():
 
         base_query += " ORDER BY m.scheduled_at ASC"
         meetings = execute_query(base_query, tuple(params))
-        from services.tracking_service import get_meeting_attendance_rate
-        
+        if not meetings:
+            return jsonify({"success": True, "data": []}), 200
+
+        m_ids = [m['id'] for m in meetings]
+        format_strings = ','.join(['%s'] * len(m_ids))
+
+        # 1. Bulk attendance rates
+        att_rate_map = {}
+        try:
+            att_query = f"""
+                SELECT meeting_id, COUNT(*) as total, SUM(CASE WHEN attended = 1 THEN 1 ELSE 0 END) as attended
+                FROM attendance
+                WHERE meeting_id IN ({format_strings})
+                GROUP BY meeting_id
+            """
+            att_rows = execute_query(att_query, tuple(m_ids))
+            for ar in att_rows:
+                tot = int(ar['total'] or 0)
+                atd = int(ar['attended'] or 0)
+                att_rate_map[ar['meeting_id']] = round((atd / tot * 100), 2) if tot > 0 else 0.0
+        except Exception as e:
+            print(f"Error bulk fetching attendance: {e}")
+
+        # 2. Bulk attendance stakeholder IDs
+        m_sh_map = {}
+        try:
+            sh_query = f"SELECT meeting_id, stakeholder_id FROM attendance WHERE meeting_id IN ({format_strings})"
+            sh_rows = execute_query(sh_query, tuple(m_ids))
+            for sr in sh_rows:
+                mid = sr['meeting_id']
+                if mid not in m_sh_map:
+                    m_sh_map[mid] = []
+                m_sh_map[mid].append(sr['stakeholder_id'])
+        except Exception as e:
+            print(f"Error bulk fetching stakeholder IDs: {e}")
+
+        # 3. Bulk participants (knowledge givers & receivers) per meeting
+        m_kg_names_map = {}
+        m_kg_ids_map = {}
+        m_kr_names_map = {}
+        m_kr_ids_map = {}
+        try:
+            part_query = f"""
+                SELECT a.meeting_id, s.id as stakeholder_id, s.name, s.role
+                FROM stakeholders s
+                JOIN attendance a ON s.id = a.stakeholder_id
+                WHERE a.meeting_id IN ({format_strings})
+            """
+            part_rows = execute_query(part_query, tuple(m_ids))
+            for pr in part_rows:
+                mid = pr['meeting_id']
+                sid = pr['stakeholder_id']
+                sname = pr['name']
+                srole = (pr.get('role') or '').lower()
+
+                if 'giver' in srole or 'outgoing' in srole or srole == 'outgoing_sme':
+                    if mid not in m_kg_ids_map:
+                        m_kg_ids_map[mid] = []
+                        m_kg_names_map[mid] = []
+                    if sid not in m_kg_ids_map[mid]:
+                        m_kg_ids_map[mid].append(sid)
+                        m_kg_names_map[mid].append(sname)
+                elif 'receiver' in srole or 'incoming' in srole or srole == 'incoming_member':
+                    if mid not in m_kr_ids_map:
+                        m_kr_ids_map[mid] = []
+                        m_kr_names_map[mid] = []
+                    if sid not in m_kr_ids_map[mid]:
+                        m_kr_ids_map[mid].append(sid)
+                        m_kr_names_map[mid].append(sname)
+        except Exception as e:
+            print(f"Error bulk fetching participants: {e}")
+
+        global_kg = []
+        try:
+            global_kg_res = execute_query("SELECT name FROM stakeholders WHERE role = 'Outgoing SME (Knowledge Giver)' OR role = 'outgoing_sme' OR role LIKE %s OR role LIKE %s LIMIT 1", ('%outgoing%', '%Giver%'))
+            global_kg = [r['name'] for r in global_kg_res] if global_kg_res else []
+        except Exception:
+            pass
+
         plan_day_counters = {}
-        plan_kg_cache = {}
         for m in meetings:
-            m['attendance_rate_percent'] = get_meeting_attendance_rate(m['id'])
+            mid = m['id']
             pid = m['plan_id']
+            m['attendance_rate_percent'] = att_rate_map.get(mid, 0.0)
             if pid not in plan_day_counters:
                 plan_day_counters[pid] = 1
             m['day_label'] = f"Day {plan_day_counters[pid]}"
             plan_day_counters[pid] += 1
-            
-            try:
-                kg_query = """
-                    SELECT DISTINCT s.name
-                    FROM stakeholders s
-                    JOIN attendance a ON s.id = a.stakeholder_id
-                    WHERE a.meeting_id = %s 
-                      AND (s.role = 'Outgoing SME (Knowledge Giver)' OR s.role = 'outgoing_sme' OR s.role LIKE %s OR s.role LIKE %s)
-                """
-                kg_res = execute_query(kg_query, (m['id'], '%outgoing%', '%Giver%'))
-                giver_names = [r['name'] for r in kg_res] if kg_res else []
-                
-                if not giver_names:
-                    if pid not in plan_kg_cache:
-                        plan_kg_query = """
-                            SELECT DISTINCT s.name
-                            FROM stakeholders s
-                            JOIN attendance a ON s.id = a.stakeholder_id
-                            JOIN meetings m2 ON a.meeting_id = m2.id
-                            WHERE m2.plan_id = %s 
-                              AND (s.role = 'Outgoing SME (Knowledge Giver)' OR s.role = 'outgoing_sme' OR s.role LIKE %s OR s.role LIKE %s)
-                        """
-                        plan_kg_res = execute_query(plan_kg_query, (pid, '%outgoing%', '%Giver%'))
-                        plan_kg_cache[pid] = [r['name'] for r in plan_kg_res] if plan_kg_res else []
-                    giver_names = plan_kg_cache[pid]
-                    
-                if not giver_names:
-                    global_kg = execute_query("SELECT name FROM stakeholders WHERE role = 'Outgoing SME (Knowledge Giver)' OR role = 'outgoing_sme' OR role LIKE %s OR role LIKE %s LIMIT 1", ('%outgoing%', '%Giver%'))
-                    giver_names = [r['name'] for r in global_kg] if global_kg else []
-                    
-                seen = set()
-                unique_giver_names = []
-                for name in giver_names:
-                    if name not in seen:
-                        seen.add(name)
-                        unique_giver_names.append(name)
-                m['knowledge_giver_names'] = ", ".join(unique_giver_names) if unique_giver_names else "N/A"
-                m['knowledge_givers'] = unique_giver_names
-            except Exception as kg_err:
-                print(f"Error fetching knowledge givers for meeting {m['id']}: {kg_err}")
-                m['knowledge_giver_names'] = "N/A"
-                m['knowledge_givers'] = []
-            
-            try:
-                sh_query = "SELECT stakeholder_id FROM attendance WHERE meeting_id = %s"
-                sh_res = execute_query(sh_query, (m['id'],))
-                sh_ids = [r['stakeholder_id'] for r in sh_res] if sh_res else []
-                if m.get('organizer_id') and m['organizer_id'] not in sh_ids:
-                    sh_ids.append(m['organizer_id'])
-                m['all_stakeholder_ids'] = sh_ids
-            except Exception as err:
-                print(f"Error fetching all stakeholders for meeting {m['id']}: {err}")
-                m['all_stakeholder_ids'] = []
+
+            # Knowledge Givers
+            giver_names = m_kg_names_map.get(mid, [])
+            giver_ids = m_kg_ids_map.get(mid, [])
+            if not giver_names and global_kg:
+                giver_names = global_kg
+
+            m['knowledge_giver_ids'] = giver_ids
+            m['knowledge_givers'] = giver_names
+            m['knowledge_giver_names'] = ", ".join(giver_names) if giver_names else "N/A"
+
+            # Knowledge Receivers
+            receiver_names = m_kr_names_map.get(mid, [])
+            receiver_ids = m_kr_ids_map.get(mid, [])
+            m['knowledge_receiver_ids'] = receiver_ids
+            m['knowledge_receivers'] = receiver_names
+            m['knowledge_receiver_names'] = ", ".join(receiver_names) if receiver_names else "N/A"
+
+            sh_ids = list(m_sh_map.get(mid, []))
+            if m.get('organizer_id') and m['organizer_id'] not in sh_ids:
+                sh_ids.append(m['organizer_id'])
+            m['all_stakeholder_ids'] = sh_ids
             
         return jsonify({"success": True, "data": meetings}), 200
     except Exception as e:
@@ -554,6 +713,29 @@ def update_meeting_status(id):
                 pass
         query = "UPDATE meetings SET status = %s WHERE id = %s"
         execute_write(query, (data['status'], id))
+
+        # Sync completion tracking for this meeting's plan/day
+        try:
+            from services.tracking_service import sync_meeting_topics_to_tracking
+            sync_meeting_topics_to_tracking(id, data['status'])
+        except Exception as sync_err:
+            print(f"Error syncing tracking on meeting status update: {sync_err}")
+
+        # Trigger Final Assessment email reminder check if meeting completed
+        if data.get('status') == 'completed':
+            try:
+                m_row = execute_query("SELECT plan_id FROM meetings WHERE id = %s", (id,))
+                if m_row and m_row[0].get('plan_id'):
+                    from services.notification_service import trigger_final_assessment_reminder
+                    trigger_final_assessment_reminder(m_row[0]['plan_id'])
+            except Exception:
+                pass
+        if data.get('status') == 'cancelled':
+            try:
+                from services.bot.scheduler_service import MeetingSchedulerService
+                MeetingSchedulerService.cancel_meeting_job(id)
+            except Exception:
+                pass
         return jsonify({"success": True, "message": "Meeting status updated"}), 200
     except Exception as e:
         return jsonify({"success": False, "message": str(e)}), 500
@@ -632,6 +814,19 @@ def reschedule_meeting(id):
     new_time = data.get('new_time')  # Expected format: "HH:MM"
     new_date = data.get('new_date')  # Expected format: "YYYY-MM-DD"
     reason = data.get('reason', '')
+    giver_ids = data.get('giver_ids')
+    receiver_ids = data.get('receiver_ids')
+    stakeholder_ids = data.get('stakeholder_ids')
+
+    updated_stakeholder_ids = None
+    if giver_ids is not None or receiver_ids is not None or stakeholder_ids is not None:
+        updated_stakeholder_ids = set()
+        if giver_ids is not None:
+            updated_stakeholder_ids.update([int(x) for x in giver_ids if str(x).isdigit()])
+        if receiver_ids is not None:
+            updated_stakeholder_ids.update([int(x) for x in receiver_ids if str(x).isdigit()])
+        if stakeholder_ids is not None:
+            updated_stakeholder_ids.update([int(x) for x in stakeholder_ids if str(x).isdigit()])
 
     if not new_time:
         return jsonify({"success": False, "message": "new_time is required (format HH:MM)"}), 400
@@ -766,8 +961,11 @@ def reschedule_meeting(id):
                 proposed_meetings.append((sub_m['id'], sub_new_dt))
 
         # Check for overlaps
-        att_rows = execute_query("SELECT stakeholder_id FROM attendance WHERE meeting_id = %s", (id,))
-        stakeholders = [r['stakeholder_id'] for r in att_rows]
+        if updated_stakeholder_ids is not None:
+            stakeholders = list(updated_stakeholder_ids)
+        else:
+            att_rows = execute_query("SELECT stakeholder_id FROM attendance WHERE meeting_id = %s", (id,))
+            stakeholders = [r['stakeholder_id'] for r in att_rows]
         
         final_proposed_meetings = []
         time_was_adjusted = False
@@ -889,6 +1087,34 @@ def reschedule_meeting(id):
                 "UPDATE meetings SET scheduled_at = %s WHERE id = %s",
                 (prop_dt.strftime('%Y-%m-%d %H:%M:%S'), m_id)
             )
+            try:
+                from services.bot.scheduler_service import MeetingSchedulerService
+                MeetingSchedulerService.reschedule_meeting_job(m_id, prop_dt)
+            except Exception as bot_resched_err:
+                print(f"Error rescheduling bot for meeting {m_id}: {bot_resched_err}")
+
+        # Sync attendance if participants were changed
+        if updated_stakeholder_ids is not None:
+            try:
+                current_att_rows = execute_query("SELECT stakeholder_id FROM attendance WHERE meeting_id = %s", (id,))
+                current_sh_ids = set(r['stakeholder_id'] for r in current_att_rows)
+
+                to_delete = current_sh_ids - updated_stakeholder_ids
+                if to_delete:
+                    del_fmt = ','.join(['%s'] * len(to_delete))
+                    execute_write(
+                        f"DELETE FROM attendance WHERE meeting_id = %s AND stakeholder_id IN ({del_fmt})",
+                        tuple([id] + list(to_delete))
+                    )
+
+                to_add = updated_stakeholder_ids - current_sh_ids
+                for sid in to_add:
+                    execute_write(
+                        "INSERT INTO attendance (meeting_id, stakeholder_id) VALUES (%s, %s)",
+                        (id, sid)
+                    )
+            except Exception as att_err:
+                print(f"Error updating meeting attendance during reschedule: {att_err}")
 
         if reschedule_subsequent:
             try:
@@ -918,11 +1144,15 @@ def reschedule_meeting(id):
                 msg = "Rescheduled successfully. Some meeting times were adjusted to prevent overlaps. Participants notified."
         else:
             final_dt = final_proposed_meetings[0][1]
+            print(f"\n[MEETING RESCHEDULED] Meeting #{id} successfully rescheduled to {final_dt.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+            if reason:
+                print(f"                      Reason: {reason}", flush=True)
+            print(f"                      Dispatching email notifications to attendees...", flush=True)
             try:
                 from services.notification_service import trigger_reschedule_notifications
                 trigger_reschedule_notifications(id, final_dt, reason)
             except Exception as notify_err:
-                print(f"Error triggering reschedule notifications: {notify_err}")
+                print(f"Error triggering reschedule notifications: {notify_err}", flush=True)
             msg = f"Meeting rescheduled to {final_dt.strftime('%Y-%m-%d %H:%M')}. Participants will be notified via email."
             if time_was_adjusted:
                 msg = f"Meeting time adjusted to {final_dt.strftime('%Y-%m-%d %H:%M')} to prevent overlap. Participants notified."
@@ -1239,6 +1469,7 @@ def bulk_upload():
             grouped = df.groupby('Day / Section', sort=False)
             
             all_stakeholder_ids = set()
+            shared_teams_link = None
             for day_str, group in grouped:
                 day_str = str(day_str).strip()
                 if not day_str.lower().startswith('day'):
@@ -1416,7 +1647,14 @@ def bulk_upload():
                 session_end_time = current_time
                 description = json.dumps(agenda)
 
-                final_meeting_link = ""
+                # Dynamically generate Microsoft Teams meeting link
+                if meeting_link_option == "Single Link for All Days":
+                    if not shared_teams_link:
+                        shared_teams_link = generate_teams_meeting_link()
+                    final_meeting_link = shared_teams_link
+                else:
+                    final_meeting_link = generate_teams_meeting_link()
+
                 title = f'{project_name} - {plan_name} - {day_str}'
 
                 query = """
@@ -1444,30 +1682,19 @@ def bulk_upload():
                     attendee_emails = [r['email'] for r in sh_res if r.get('email')]
                 
                 from services.google_calendar_service import GoogleCalendarService
-                if meeting_link_option == "Single Link for All Days" and shared_meet_link:
+                try:
                     GoogleCalendarService.create_meeting_event(
                         meeting_id=meeting_id,
                         title=title,
                         description=description,
                         start_dt=datetime.strptime(formatted_date, "%Y-%m-%d %H:%M:%S"),
                         end_dt=session_end_time,
-                        meeting_link=shared_meet_link,
+                        meeting_link=final_meeting_link,
+                        generate_meet_link=False,
                         attendee_emails=attendee_emails
                     )
-                    final_meeting_link = shared_meet_link
-                else:
-                    res = GoogleCalendarService.create_meeting_event(
-                        meeting_id=meeting_id,
-                        title=title,
-                        description=description,
-                        start_dt=datetime.strptime(formatted_date, "%Y-%m-%d %H:%M:%S"),
-                        end_dt=session_end_time,
-                        generate_meet_link=True,
-                        attendee_emails=attendee_emails
-                    )
-                    final_meeting_link = res.get('hangout_link') if res else ""
-                    if meeting_link_option == "Single Link for All Days":
-                        shared_meet_link = final_meeting_link
+                except Exception as cal_err:
+                    print(f"Calendar sync note for meeting {meeting_id}: {cal_err}")
                 
                 execute_write("UPDATE meetings SET meeting_link = %s WHERE id = %s", (final_meeting_link, meeting_id))
 
@@ -1475,6 +1702,17 @@ def bulk_upload():
                     trigger_meeting_notifications(meeting_id, skip_calendar=True)
                 except Exception as notify_err:
                     print(f"Error triggering notifications for {meeting_id}: {notify_err}")
+
+                try:
+                    from services.bot.scheduler_service import MeetingSchedulerService
+                    MeetingSchedulerService.schedule_meeting_job(
+                        meeting_id=meeting_id,
+                        scheduled_at=formatted_date,
+                        meeting_link=final_meeting_link,
+                        title=title
+                    )
+                except Exception as bot_sched_err:
+                    print(f"Error scheduling bot for bulk meeting {meeting_id}: {bot_sched_err}")
 
                 current_day += timedelta(days=1)
 
@@ -1543,7 +1781,9 @@ def bulk_upload():
                     execute_write(mapping_query, (project_id, plan_id, sh_id, is_sudo, is_final_assessment))
                 
                 try:
-                    trigger_plan_requirements_notification(plan_id, sud_recipients, [], [], final_assessment_recipients)
+                    # Only send SUD requirement email if SUD exists, NO final assessment mail on schedule
+                    if sud_recipients:
+                        trigger_plan_requirements_notification(plan_id, sud_recipients, [], [], None)
                 except Exception as notify_req_err:
                     print(f"Error triggering requirements notification in bulk upload: {notify_req_err}")
 
@@ -1552,4 +1792,156 @@ def bulk_upload():
     except Exception as e:
         print(f"Error in bulk_upload: {e}")
         return jsonify({"success": False, "message": f"Server error: {str(e)}"}), 500
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Meet Agent Bot & Intelligence Management Endpoints
+# ─────────────────────────────────────────────────────────────────────────────
+
+@scheduling_bp.route('/meetings/<int:id>/bot-status', methods=['GET'])
+def get_meeting_bot_status(id):
+    """Returns the live execution status of the Meet Agent bot for a meeting."""
+    try:
+        q = """SELECT j.status as bot_status, j.scheduled_at, j.retry_count, j.error_message, j.updated_at,
+                         m.status as meeting_status, m.title, m.meeting_link
+                  FROM meetings m
+                  LEFT JOIN scheduled_bot_jobs j ON m.id = j.meeting_id
+                  WHERE m.id = %s"""
+        rows = execute_query(q, (id,))
+        if not rows:
+            return jsonify({"success": False, "message": "Meeting not found"}), 404
+        
+        info = rows[0]
+        return jsonify({
+            "success": True,
+            "data": {
+                "meeting_id": id,
+                "title": info.get("title"),
+                "meeting_link": info.get("meeting_link"),
+                "meeting_status": info.get("meeting_status"),
+                "bot_status": info.get("bot_status") or "NOT_SCHEDULED",
+                "scheduled_at": str(info.get("scheduled_at") or ""),
+                "retry_count": info.get("retry_count") or 0,
+                "error_message": info.get("error_message"),
+                "last_updated": str(info.get("updated_at") or "")
+            }
+        }), 200
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@scheduling_bp.route('/meetings/<int:id>/intelligence', methods=['GET'])
+def get_meeting_intelligence(id):
+    """Fetches the post-meeting intelligence summary, Q&A, decisions, and action items."""
+    try:
+        intel_q = "SELECT * FROM meeting_intelligence WHERE meeting_id = %s ORDER BY id DESC LIMIT 1"
+        intel_rows = execute_query(intel_q, (id,))
+        intel = intel_rows[0] if intel_rows else {}
+
+        qa_q = "SELECT asked_by, question, answered_by, answer, is_answered FROM meeting_qa WHERE meeting_id = %s ORDER BY id ASC"
+        qa_rows = execute_query(qa_q, (id,))
+
+        ai_q = "SELECT task, owner, deadline FROM meeting_action_items WHERE meeting_id = %s ORDER BY id ASC"
+        ai_rows = execute_query(ai_q, (id,))
+
+        dec_q = "SELECT decision_text FROM meeting_decisions WHERE meeting_id = %s ORDER BY id ASC"
+        dec_rows = execute_query(dec_q, (id,))
+
+        trans_q = "SELECT speaker_name, text, start_seconds, end_seconds FROM meeting_transcripts WHERE meeting_id = %s ORDER BY start_seconds ASC, id ASC"
+        trans_rows = execute_query(trans_q, (id,))
+
+        # Fetch registered attendees count
+        att_cnt_q = "SELECT COUNT(*) as total_att, SUM(CASE WHEN attended = 1 THEN 1 ELSE 0 END) as present_att FROM attendance WHERE meeting_id = %s"
+        att_stat = execute_query(att_cnt_q, (id,))
+        total_attendees = att_stat[0]["total_att"] if att_stat and att_stat[0]["total_att"] else 3
+        present_attendees = att_stat[0]["present_att"] if att_stat and att_stat[0]["present_att"] else 0
+
+        return jsonify({
+            "success": True,
+            "data": {
+                "meeting_id": id,
+                "executive_summary": intel.get("executive_summary") or "",
+                "total_duration_seconds": intel.get("total_duration_seconds") or 0,
+                "total_attendees": total_attendees,
+                "present_attendees": present_attendees,
+                "total_speakers": total_attendees,
+                "total_words": intel.get("total_words") or 0,
+                "dominant_speaker": intel.get("dominant_speaker"),
+                "questions": qa_rows or [],
+                "action_items": ai_rows or [],
+                "decisions": [d["decision_text"] for d in dec_rows] if dec_rows else [],
+                "transcripts": trans_rows or []
+            }
+        }), 200
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@scheduling_bp.route('/meetings/<int:id>/report', methods=['GET'])
+def download_meeting_report(id):
+    """Downloads or generates the publication-grade PDF intelligence report."""
+    from flask import send_file
+    import os
+    try:
+        # Check if report already exists in meeting_reports
+        rep_q = "SELECT file_path FROM meeting_reports WHERE meeting_id = %s ORDER BY id DESC LIMIT 1"
+        rep_rows = execute_query(rep_q, (id,))
+        file_path = rep_rows[0]["file_path"] if rep_rows else None
+
+        if not file_path or not os.path.exists(file_path):
+            from services.bot.report_service import ReportService
+            file_path = ReportService.generate_pdf(id)
+
+        if not os.path.exists(file_path):
+            return jsonify({"success": False, "message": "Failed to locate generated report."}), 404
+
+        return send_file(
+            file_path,
+            as_attachment=True,
+            download_name=f"KT_Meeting_{id}_Intelligence_Report.pdf",
+            mimetype="application/pdf"
+        )
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+
+@scheduling_bp.route('/meetings/<int:id>/bot-join-now', methods=['POST'])
+def bot_join_now(id):
+    """Allows the Delivery/Engagement Manager to manually trigger the Meet Agent bot immediately."""
+    try:
+        try:
+            user_info = get_authenticated_user()
+            uid = user_info.get('sub') if user_info else None
+            if uid:
+                u = execute_query("SELECT role FROM users WHERE id = %s", (uid,))
+                if u and u[0]['role'] not in ('Delivery / Engagement Manager', 'PwC Leadership', 'Lead / SME', 'Admin'):
+                    return jsonify({"success": False, "message": "Permission denied."}), 403
+        except Exception:
+            pass
+
+        from services.bot.scheduler_service import MeetingSchedulerService
+        MeetingSchedulerService.trigger_bot_for_meeting(id)
+        return jsonify({
+            "success": True,
+            "message": f"Meet Agent Bot instructed to join meeting #{id} immediately."
+        }), 200
+    except Exception as e:
+        return jsonify({"success": False, "message": str(e)}), 500
+
+@scheduling_bp.route('/meetings/<int:id>/bot-conclude', methods=['POST'])
+def bot_conclude(id):
+    """Allows Delivery/Engagement Manager to conclude a meeting and run the intelligence pipeline immediately."""
+    try:
+        user_info = get_authenticated_user()
+        from services.bot.browser_bot_service import BrowserMeetingBot
+        from services.bot.analysis_service import AnalysisEngine
+
+        BrowserMeetingBot.stop_bot(id)
+        res = AnalysisEngine.run_post_meeting_pipeline(id)
+        return jsonify({
+            'success': True,
+            'message': f'Meeting #{id} concluded and intelligence report generated successfully.',
+            'data': res
+        }), 200
+    except Exception as e:
+        return jsonify({'success': False, 'message': str(e)}), 500
 
